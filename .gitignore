@@ -1,0 +1,29 @@
+# 大文件
+models/
+*.bin
+*.gguf
+*.pt
+*.pth
+*.onnx
+*.mp4
+*.mp3
+*.wav
+*.m4s
+
+# 输出目录
+output/
+output_*/
+
+# Python
+venv*/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+
+# IDE
+.vscode/
+.idea/
+
+# 系统文件
+Thumbs.db
