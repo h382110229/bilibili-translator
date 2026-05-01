@@ -25,7 +25,7 @@ from flask import Flask, render_template_string, request, jsonify, redirect, url
 BASE_DIR = Path(__file__).parent
 OUTPUT_DIR = BASE_DIR / "output"
 CACHE_DIR = BASE_DIR / ".cache"
-OBSIDIAN_DIR = Path(os.environ.get("OBSIDIAN_VAULT", str(Path.home() / "Github/HawkNote"))) / "学习资源" / "B站视频笔记自动化"
+OBSIDIAN_DIR = Path.home() / "Github/HawkNote/学习资源/B站视频笔记自动化"
 PORT = 18080
 
 app = Flask(__name__)

@@ -4,8 +4,10 @@ OCR 文字识别模块
 """
 
 import os
+import threading
 from pathlib import Path
 from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa: kept for API compat
 from dataclasses import dataclass, field
 
 
@@ -64,42 +66,51 @@ class OCRProcessor:
         self.lang = lang
         self.model_type = model_type
         self._ocr = None
+        self._init_lock = threading.Lock()
 
     @property
     def ocr(self):
-        """懒加载 PaddleOCR 实例"""
+        """懒加载 PaddleOCR 实例（线程安全）"""
         if self._ocr is None:
-            try:
-                from paddleocr import PaddleOCR
-
-                if self.model_type in self.MODELS:
-                    det_model = self.MODELS[self.model_type]["det"]
-                    rec_model = self.MODELS[self.model_type]["rec"]
-                    print(f"[OCRProcessor] 使用模型: {self.model_type} (det={det_model}, rec={rec_model})")
-                else:
-                    det_model = None
-                    rec_model = None
-                    print(f"[OCRProcessor] 使用默认模型 (lang={self.lang})")
-
-                # PaddleOCR 3.x：关闭 doc preprocessor，视频帧不需要文档矫正
-                kwargs = dict(
-                    lang=self.lang,
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                )
-                if det_model:
-                    kwargs["text_detection_model_name"] = det_model
-                if rec_model:
-                    kwargs["text_recognition_model_name"] = rec_model
-
-                self._ocr = PaddleOCR(**kwargs)
-                print(f"[OCRProcessor] PaddleOCR 已初始化 (lang={self.lang}, model={self.model_type})")
-            except ImportError:
-                raise RuntimeError(
-                    "PaddleOCR 未安装\n"
-                    "请安装: pip install paddleocr paddlepaddle"
-                )
+            with self._init_lock:
+                if self._ocr is None:
+                    try:
+                        self._init_ocr()
+                    except ImportError:
+                        raise RuntimeError(
+                            "PaddleOCR 未安装\n"
+                            "请安装: pip install paddleocr paddlepaddle"
+                        )
         return self._ocr
+
+    def _init_ocr(self):
+        """初始化 PaddleOCR 实例"""
+        from paddleocr import PaddleOCR
+
+        if self.model_type in self.MODELS:
+            det_model = self.MODELS[self.model_type]["det"]
+            rec_model = self.MODELS[self.model_type]["rec"]
+            print(f"[OCRProcessor] 使用模型: {self.model_type} (det={det_model}, rec={rec_model})")
+        else:
+            det_model = None
+            rec_model = None
+            print(f"[OCRProcessor] 使用默认模型 (lang={self.lang})")
+
+        # PaddleOCR 3.x：关闭 doc preprocessor，视频帧不需要文档矫正
+        # 注意：指定模型名称时 lang 会被忽略，不传 lang 可消除 warning
+        kwargs = dict(
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+        )
+        if not det_model:
+            kwargs["lang"] = self.lang
+        if det_model:
+            kwargs["text_detection_model_name"] = det_model
+        if rec_model:
+            kwargs["text_recognition_model_name"] = rec_model
+
+        self._ocr = PaddleOCR(**kwargs)
+        print(f"[OCRProcessor] PaddleOCR 已初始化 (lang={self.lang}, model={self.model_type})")
 
     def recognize_frame(
         self,
@@ -158,46 +169,53 @@ class OCRProcessor:
         frame_paths: list[str],
         interval: int = 5,
         confidence_threshold: float = 0.3,
-        skip_empty: bool = True
+        skip_empty: bool = True,
+        max_workers: int = 1,
     ) -> list[OCRResult]:
         """
-        批量识别多帧图片
+        批量识别多帧图片（串行版本）
+
+        ⚠️ PaddleOCR C++ 推理引擎非线程安全，多线程会导致 SIGSEGV。
+        必须使用串行模式 (max_workers=1)。
 
         Args:
             frame_paths: 图片文件路径列表
             interval: 帧间隔（秒），用于计算时间戳
             confidence_threshold: 置信度阈值
             skip_empty: 是否跳过无文字结果的帧
+            max_workers: 并发数（强制为1，参数保留兼容）
 
         Returns:
             OCRResult 列表
         """
-        results = []
         total = len(frame_paths)
+        results = []
+
+        print(f"[OCRProcessor] 串行识别 {total} 帧...")
 
         for i, path in enumerate(frame_paths):
             timestamp = i * interval
             result = self.recognize_frame(
                 path, timestamp, confidence_threshold
             )
+            completed = i + 1
 
-            # 跳过无文字帧
             if skip_empty and not result.texts:
-                continue
+                pass
+            else:
+                results.append(result)
 
-            results.append(result)
-
-            # 进度输出
-            if (i + 1) % 10 == 0 or i == total - 1:
+            if completed % 10 == 0 or completed == total:
                 texts_count = len(result.texts)
                 print(
-                    f"[OCRProcessor] 进度: {i+1}/{total} "
-                    f"({os.path.basename(path)}) "
+                    f"[OCRProcessor] 进度: {completed}/{total} "
+                    f"({os.path.basename(result.frame_path)}) "
                     f"识别到 {texts_count} 个文字区域"
                 )
 
         print(f"[OCRProcessor] 批量识别完成: {len(results)}/{total} 帧有文字")
         return results
+
 
     def merge_ocr_with_asr(
         self,
@@ -312,3 +330,69 @@ class OCRProcessor:
             f.write("\n".join(lines))
 
         print(f"[OCRProcessor] OCR 结果已保存: {output_path}")
+
+class GPUOCREngine:
+    """GPU 加速 OCR 引擎：ONNX det (GPU) + ONNX rec (CPU)"""
+
+    def __init__(self, device: str = "GPU"):
+        self.device = device
+        self._engine = None
+
+    def __enter__(self):
+        # 从项目根目录导入
+        import sys
+        from pathlib import Path
+        project_root = Path(__file__).parent.parent
+        if str(project_root) not in sys.path:
+            sys.path.insert(0, str(project_root))
+        from ocr_gpu_service_v3 import FullGPUOCREngine
+        self._engine = FullGPUOCREngine(device=self.device)
+        self._engine.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._engine:
+            self._engine.stop()
+        return False
+
+    def recognize_frame(self, image_path: str, timestamp: float = 0.0) -> OCRResult:
+        result = self._engine.recognize_frame(image_path)
+        return OCRResult(
+            frame_path=image_path,
+            timestamp=timestamp,
+            texts=result.get("texts", []),
+            confidences=result.get("confidences", []),
+        )
+
+
+class HybridOCREngine:
+    """混合 OCR 引擎：PaddleOCR det + ONNX rec (CPU)"""
+
+    def __init__(self, device: str = "GPU"):
+        self.device = device
+        self._engine = None
+
+    def __enter__(self):
+        import sys
+        from pathlib import Path
+        project_root = Path(__file__).parent.parent
+        if str(project_root) not in sys.path:
+            sys.path.insert(0, str(project_root))
+        from ocr_gpu_service_v3 import HybridOCREngine as Hybrid
+        self._engine = Hybrid(device=self.device)
+        self._engine.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._engine:
+            self._engine.stop()
+        return False
+
+    def recognize_frame(self, image_path: str, timestamp: float = 0.0) -> OCRResult:
+        result = self._engine.recognize_frame(image_path)
+        return OCRResult(
+            frame_path=image_path,
+            timestamp=timestamp,
+            texts=result.get("texts", []),
+            confidences=result.get("confidences", []),
+        )

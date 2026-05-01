@@ -27,6 +27,8 @@ B站视频AI转译系统 - 主入口
 """
 
 import argparse
+import subprocess
+import sys
 import os
 import sys
 import json
@@ -44,14 +46,28 @@ from bilibili_downloader import UniversalDownloader, BilibiliDownloader
 # 云端模块（可选依赖）
 CLOUD_ASR_AVAILABLE = False
 CLOUD_OCR_AVAILABLE = False
+GEMINI_ASR_AVAILABLE = False
 try:
     from asr_cloud import GroqASR
     CLOUD_ASR_AVAILABLE = True
 except ImportError:
     pass
 try:
+    from asr_gemini import GeminiASR
+    GEMINI_ASR_AVAILABLE = True
+except ImportError:
+    pass
+try:
     from ocr_cloud import CloudOCRProcessor
     CLOUD_OCR_AVAILABLE = True
+except ImportError:
+    pass
+
+# 本地翻译模块（可选依赖）
+LOCAL_TRANSLATOR_AVAILABLE = False
+try:
+    from translator_local import LocalTranslator
+    LOCAL_TRANSLATOR_AVAILABLE = True
 except ImportError:
     pass
 
@@ -61,6 +77,106 @@ try:
     LLM_AVAILABLE = True
 except ImportError:
     LLM_AVAILABLE = False
+import urllib.request
+import urllib.error
+
+
+def fetch_bilibili_cc_subtitles(bv_id, cid, cookie=""):
+    api_url = f"https://api.bilibili.com/x/player/v2?bvid={bv_id}&cid={cid}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "Referer": f"https://www.bilibili.com/video/{bv_id}",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(api_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        subtitle_info = data.get("data", {}).get("subtitle", {})
+        subtitles = subtitle_info.get("subtitles", [])
+        lang_list = [s.get("lan_doc", s.get("lan", "?")) for s in subtitles]
+        print(f"  [CC] found {len(subtitles)} subtitles: {lang_list}")
+        return subtitles
+    except Exception as e:
+        print(f"  [CC] failed to get subtitles: {e}")
+        return []
+
+
+def download_bilibili_cc_content(subtitle_url, cookie=""):
+    if subtitle_url.startswith("//"):
+        subtitle_url = "https:" + subtitle_url
+    elif not subtitle_url.startswith("http"):
+        subtitle_url = "https://api.bilibili.com/x/player/v2?subtitle_url=" + subtitle_url
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(subtitle_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if "body" in data:
+            body = data["body"]
+        elif "data" in data and "body" in data.get("data", {}):
+            body = data["data"]["body"]
+        else:
+            body = data
+        if isinstance(body, list):
+            return body
+        return []
+    except Exception as e:
+        print(f"  [CC] failed to download content: {e}")
+        return []
+
+
+def cc_subtitles_to_segments(cc_body):
+    segments = []
+    for item in cc_body:
+        segments.append({
+            "start": item.get("from", 0.0),
+            "end": item.get("to", 0.0),
+            "text": item.get("content", ""),
+        })
+    return segments
+
+
+def merge_cc_and_asr(cc_segments, asr_segments):
+    if not cc_segments:
+        return asr_segments
+    if not asr_segments:
+        return cc_segments
+    cc_segments = sorted(cc_segments, key=lambda x: x["start"])
+    asr_segments = sorted(asr_segments, key=lambda x: x["start"])
+    merged = []
+    cc_idx = 0
+    asr_idx = 0
+    while cc_idx < len(cc_segments) or asr_idx < len(asr_segments):
+        if cc_idx >= len(cc_segments):
+            merged.extend(asr_segments[asr_idx:])
+            break
+        if asr_idx >= len(asr_segments):
+            merged.extend(cc_segments[cc_idx:])
+            break
+        cc = cc_segments[cc_idx]
+        asr = asr_segments[asr_idx]
+        if asr["start"] < cc["end"] and asr["end"] > cc["start"]:
+            merged.append(cc)
+            if asr["end"] <= cc["end"]:
+                asr_idx += 1
+            else:
+                cc_idx += 1
+        elif cc["start"] < asr["start"]:
+            merged.append(cc)
+            cc_idx += 1
+        else:
+            merged.append(asr)
+            asr_idx += 1
+    merged.sort(key=lambda x: x["start"])
+    return merged
+
+
 
 
 def download_video(
@@ -92,6 +208,8 @@ def video_to_subtitles(
     asr_provider: str = "local",
     groq_api_key: str = "",
     groq_model: str = "large-v3",
+    gemini_api_key: str = "",
+    gemini_model: str = "3.1-flash-lite",
     # OCR 配置
     ocr_enabled: bool = True,
     ocr_provider: str = "local",
@@ -99,6 +217,7 @@ def video_to_subtitles(
     ocr_confidence: float = 0.5,
     ocr_lang: str = "ch",
     ocr_model_type: str = "server",
+    ocr_engine: str = "paddle",
     baidu_api_key: str = "",
     baidu_secret_key: str = "",
     ocrspace_api_key: str = "helloworld",
@@ -109,6 +228,10 @@ def video_to_subtitles(
     llm_api_key: str = None,
     bilibili_cookie: str = "",
     all_pages: bool = True,
+    # 翻译配置
+    translate_enabled: bool = False,
+    translate_batch_size: int = 15,
+    translate_lang: str = "en",
 ) -> dict:
     """
     视频转字幕完整流程（ASR + OCR）
@@ -158,6 +281,29 @@ def video_to_subtitles(
 
     video_name = Path(video_path).stem
 
+    # Fetch CC subtitles (Bilibili only)
+    cc_segments = []
+    if url and "bilibili" in url:
+        try:
+            from bilibili_downloader import BilibiliDownloader
+            bv_id = BilibiliDownloader.extract_bv_id(url)
+            if bv_id:
+                info = BilibiliDownloader().get_video_info(url)
+                cc_subs = fetch_bilibili_cc_subtitles(bv_id, info.cid, cookie=bilibili_cookie)
+                zh_sub = None
+                for s in cc_subs:
+                    if "zh" in s.get("lan", ""):
+                        zh_sub = s
+                        break
+                if not zh_sub and cc_subs:
+                    zh_sub = cc_subs[0]
+                if zh_sub:
+                    cc_body = download_bilibili_cc_content(zh_sub.get("subtitle_url", ""), cookie=bilibili_cookie)
+                    cc_segments = cc_subtitles_to_segments(cc_body)
+                    print(f"  [CC] loaded {len(cc_segments)} segments")
+        except Exception as e:
+            print(f"  [CC] subtitle fetch failed: {e}")
+
     # Step 1: 初始化
     print("\n[1/6] 初始化组件...")
     processor = AudioProcessor()
@@ -180,6 +326,20 @@ def video_to_subtitles(
             language=language,
         )
         asr_provider_label = "cloud (Groq)"
+    elif asr_provider == "gemini":
+        if not GEMINI_ASR_AVAILABLE:
+            print("  warning: Gemini ASR module not available, falling back to local")
+            asr_provider_label = "local"
+        elif not gemini_api_key:
+            print("  warning: No Gemini API Key provided, falling back to local")
+            asr_provider_label = "local"
+        else:
+            translator = GeminiASR(
+                api_key=gemini_api_key,
+                model=gemini_model,
+                language=language,
+            )
+            asr_provider_label = f"cloud (Gemini {gemini_model})"
     else:
         if model_path is None:
             default_model = os.path.join(os.path.dirname(__file__), "models", "ggml-base.bin")
@@ -217,6 +377,10 @@ def video_to_subtitles(
                 print(f"  ⚠️ 云端 OCR 初始化失败: {e}，降级到本地")
                 ocr_processor = OCRProcessor(lang=ocr_lang, model_type=ocr_model_type)
                 ocr_provider_label = f"local ({ocr_model_type})"
+        elif ocr_engine == "openvino-gpu":
+            # GPU 加速 OCR：不在这里初始化，Step 4 中通过子进程调用
+            ocr_processor = None
+            ocr_provider_label = "openvino-gpu (GPU加速, 按需启停)"
         else:
             ocr_processor = OCRProcessor(lang=ocr_lang, model_type=ocr_model_type)
             ocr_provider_label = f"local ({ocr_model_type})"
@@ -234,6 +398,44 @@ def video_to_subtitles(
     md_path = os.path.join(output_dir, f"{video_name}_transcription.md")
     asr_result = translator.transcribe(audio_path, output_path=md_path)
 
+    # Step 3.2: merge CC + ASR
+    if cc_segments:
+        print("\n  Merging CC subtitles + ASR...")
+        merged_count = len(asr_result["segments"])
+        asr_result["segments"] = merge_cc_and_asr(cc_segments, asr_result["segments"])
+        asr_result["text"] = "\n".join(s["text"] for s in asr_result["segments"])
+        print(f"  CC({len(cc_segments)}) + ASR({merged_count}) = {len(asr_result[segments])} segments")
+
+    # Step 3.5: 本地翻译（可选，按需启动 Gemma 4）
+    translated_segments = None
+    if translate_enabled:
+        if LOCAL_TRANSLATOR_AVAILABLE:
+            print("\n[3.5/6] 本地 LLM 翻译 (Gemma 4 E4B)...")
+            try:
+                local_translator = LocalTranslator(auto_start=True)
+                translated_segments = local_translator.translate_segments(
+                    asr_result["segments"],
+                    batch_size=translate_batch_size,
+                    target_lang=translate_lang,
+                )
+                # 保存翻译结果
+                trans_md_path = os.path.join(output_dir, f"{video_name}_translated.md")
+                with open(trans_md_path, "w", encoding="utf-8") as _tf:
+                    _tf.write(f"# {video_name} - 翻译结果\n\n")
+                    _tf.write(f"- 目标语言: {translate_lang}\n")
+                    _tf.write(f"- 片段数: {len(translated_segments)}\n\n")
+                    _tf.write("| 时间 | 原文 | 译文 |\n")
+                    _tf.write("|------|------|------|\n")
+                    for _seg in translated_segments:
+                        _ts = _format_time(_seg["start"])
+                        _tf.write(f"| {_ts} | {_seg.get('text','')} | {_seg.get('translated_text','')} |\n")
+                print(f"  ✅ 翻译结果已保存: {trans_md_path}")
+            except Exception as e:
+                print(f"  ⚠️ 翻译失败: {e}（不影响其他步骤）")
+                translated_segments = None
+        else:
+            print("  ⚠️ translator_local 模块不可用，跳过翻译")
+
     # Step 4: OCR 视频帧文字识别
     ocr_results = []
     merged_segments = asr_result["segments"]
@@ -249,14 +451,65 @@ def video_to_subtitles(
 
         if frames:
             # 4b: OCR 识别
-            ocr_results = ocr_processor.recognize_frames(
-                frames,
-                interval=ocr_interval,
-                confidence_threshold=ocr_confidence,
-                skip_empty=True,
-            )
+            if ocr_processor is None and ocr_engine == "openvino-gpu":
+                # GPU 加速 OCR：通过独立子进程调用，任务结束后自动释放 GPU
+                print("  启动 GPU OCR 子进程（ONNX Runtime + OpenVINO EP）...")
+                ocr_output_json = os.path.join(output_dir, "_ocr_gpu_results.json")
+                gpu_service_script = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)), "ocr_gpu_service_v3.py"
+                )
+                cmd = [
+                    sys.executable, gpu_service_script,
+                    "--engine", "full-gpu",
+                    "--device", "GPU",
+                    "--frames-dir", frames_dir,
+                    "--interval", str(ocr_interval),
+                    "--output", ocr_output_json,
+                ]
+                print(f"  命令: {' '.join(cmd)}")
+                t_gpu = time.time()
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                gpu_elapsed = time.time() - t_gpu
+                if proc.returncode != 0:
+                    print(f"  ⚠️ GPU OCR 失败 (rc={proc.returncode}), fallback 到 PaddleOCR")
+                    print(f"  stderr: {proc.stderr[-500:]}")
+                    _fallback_ocr = OCRProcessor(lang=ocr_lang, model_type=ocr_model_type)
+                    ocr_results = _fallback_ocr.recognize_frames(
+                        frames, interval=ocr_interval,
+                        confidence_threshold=ocr_confidence, skip_empty=True,
+                    )
+                else:
+                    print(f"  GPU OCR 完成: {gpu_elapsed:.1f}s")
+                    # 加载 GPU OCR 结果并转换为 OCRResult 对象
+                    if os.path.exists(ocr_output_json):
+                        with open(ocr_output_json, "r", encoding="utf-8") as _jf:
+                            _gpu_data = json.load(_jf)
+                        for _gr in _gpu_data:
+                            _ocr_res = OCRResult(
+                                frame_path=_gr.get("path", ""),
+                                timestamp=_gr.get("timestamp", 0),
+                                texts=_gr.get("texts", []),
+                                confidences=_gr.get("confidences", []),
+                            )
+                            ocr_results.append(_ocr_res)
+                        print(f"  加载 GPU OCR 结果: {len(ocr_results)} 帧")
+                    else:
+                        print(f"  ⚠️ 结果文件不存在, fallback 到 PaddleOCR")
+                        _fallback_ocr = OCRProcessor(lang=ocr_lang, model_type=ocr_model_type)
+                        ocr_results = _fallback_ocr.recognize_frames(
+                            frames, interval=ocr_interval,
+                            confidence_threshold=ocr_confidence, skip_empty=True,
+                        )
+            else:
+                # 本地/云端 OCR（原有逻辑）
+                ocr_results = ocr_processor.recognize_frames(
+                    frames,
+                    interval=ocr_interval,
+                    confidence_threshold=ocr_confidence,
+                    skip_empty=True,
+                )
 
-            # 保存 OCR 结果（兼容云端和本地结果格式）
+            # 保存 OCR 结果
             ocr_md_path = os.path.join(output_dir, f"{video_name}_ocr.md")
             if ocr_provider == "cloud":
                 _save_cloud_ocr_results(ocr_results, ocr_md_path)
@@ -301,6 +554,7 @@ def video_to_subtitles(
         "ocr_texts_total": sum(len(r.texts) for r in ocr_results),
         "merged_segments_count": len(merged_segments),
         "structured_md": structured_md_path,
+        "translated_segments": translated_segments,
         "segments": merged_segments
     }
     with open(json_path, "w", encoding="utf-8") as f:
@@ -368,6 +622,9 @@ def video_to_subtitles(
     print(f"  JSON:        {json_path}")
     if structured_md_path:
         print(f"  LLM 结构化:  {structured_md_path}")
+    if translated_segments:
+        trans_md_path = os.path.join(output_dir, f"{video_name}_translated.md")
+        print(f"  翻译结果:    {trans_md_path}")
     print(f"  ASR 片段:    {len(asr_result['segments'])}")
     print(f"  OCR 帧数:    {len(ocr_results)}")
     print(f"  合并片段:    {len(merged_segments)}")
@@ -546,7 +803,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-ocr", action="store_true", help="禁用 OCR")
     parser.add_argument("--ocr-interval", type=int, default=5, help="OCR 帧间隔秒数 (默认: 5)")
     parser.add_argument("--ocr-confidence", type=float, default=0.5, help="OCR 置信度阈值 (默认: 0.5)")
-    parser.add_argument("--asr-provider", default="local", choices=["local", "cloud"],
+    parser.add_argument("--asr-provider", default="local", choices=["local", "cloud", "gemini"],
                         help="ASR 引擎: local=本地whisper-cli, cloud=云端Groq Whisper API (默认: local)")
     parser.add_argument("--groq-api-key", default=None, help="Groq API Key (云端ASR用，也可设环境变量 GROQ_API_KEY)")
     parser.add_argument("--groq-model", default="large-v3-turbo", choices=["large-v3", "large-v3-turbo"],
@@ -560,10 +817,17 @@ if __name__ == "__main__":
     parser.add_argument("--ocr-lang", default="ch", help="OCR 语言 (默认: ch, 本地OCR用)")
     parser.add_argument("--ocr-model", default="server", choices=["server", "mobile", "mobile-v4"],
                         help="本地OCR模型: server/mobile/mobile-v4 (默认: server, 本地OCR用)")
+    parser.add_argument("--ocr-engine", default="paddle", choices=["paddle", "openvino-gpu"],
+                        help="OCR 推理引擎: paddle=PaddleOCR原生(CPU), openvino-gpu=ONNX+OpenVINO GPU加速 (默认: paddle)")
     parser.add_argument("--quality", type=int, default=32, help="视频画质: 16=360P, 32=480P, 64=720P, 80=1080P (默认: 32)")
     parser.add_argument("--keep-video", action="store_true", help="保留下载的视频文件（默认删除）")
     parser.add_argument("--no-llm", action="store_true", help="禁用 LLM 结构化整理")
+    parser.add_argument("--translate", action="store_true", help="启用本地 LLM 翻译（Gemma 4 E4B，按需启动）")
+    parser.add_argument("--translate-batch-size", type=int, default=15, help="翻译批量大小 (默认: 15)")
+    parser.add_argument("--translate-lang", default="en", help="翻译目标语言 (默认: en)")
     parser.add_argument("--llm-api-key", default=None, help="LongCat API Key（默认从 ~/.hermes/config.yaml 读取）")
+    parser.add_argument("--gemini-api-key", default=None, help="Google AI Studio API Key (Gemini ASR)")
+    parser.add_argument("--gemini-model", default="3.1-flash-lite", choices=["3.1-flash-lite", "3-flash"], help="Gemini ASR model")
     parser.add_argument("--bilibili-cookie", default=None, help="B站浏览器 Cookie（用于绕过412反爬，也可设环境变量 BILIBILI_COOKIE）")
     parser.add_argument("--all-pages", action="store_true", default=True, help="下载B站视频所有分P并合并（默认开启）")
     parser.add_argument("--single-page", action="store_true", help="仅下载单分P（忽略其他分P）")
@@ -580,6 +844,7 @@ if __name__ == "__main__":
 
     # API Key：命令行参数 > 环境变量
     groq_api_key = args.groq_api_key or os.environ.get("GROQ_API_KEY", "")
+    gemini_api_key = args.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
     baidu_api_key = args.baidu_api_key or os.environ.get("BAIDU_OCR_API_KEY", "")
     baidu_secret_key = args.baidu_secret_key or os.environ.get("BAIDU_OCR_SECRET_KEY", "")
     ocrspace_api_key = args.ocrspace_api_key or os.environ.get("OCRSPACE_API_KEY", "helloworld")
@@ -600,7 +865,10 @@ if __name__ == "__main__":
         asr_provider=args.asr_provider,
         groq_api_key=groq_api_key,
         groq_model=args.groq_model,
+        gemini_api_key=gemini_api_key,
+        gemini_model=args.gemini_model,
         ocr_enabled=not args.no_ocr,
+        ocr_engine=args.ocr_engine,
         ocr_provider=args.ocr_provider,
         ocr_interval=args.ocr_interval,
         ocr_confidence=args.ocr_confidence,
@@ -615,4 +883,7 @@ if __name__ == "__main__":
         llm_api_key=args.llm_api_key,
         bilibili_cookie=bilibili_cookie,
         all_pages=all_pages,
+        translate_enabled=args.translate,
+        translate_batch_size=args.translate_batch_size,
+        translate_lang=args.translate_lang,
     )

@@ -2,7 +2,7 @@
 LLM 结构化总结模块
 将 whisper ASR 输出的原始文本，通过 LLM 整理为结构化 Markdown
 
-使用 LongCat API (OpenAI 兼容格式)
+使用 MiMo API (OpenAI 兼容格式)
 """
 
 import os
@@ -14,9 +14,9 @@ from typing import Optional
 class LLMSummarizer:
     """调用 LLM 将 ASR 原始文本整理为结构化 Markdown"""
 
-    # LongCat API 配置（从 Hermes config.yaml 读取）
-    DEFAULT_BASE_URL = "https://api.longcat.chat/openai"
-    DEFAULT_MODEL = "LongCat-2.0-Preview"
+    # MiMo API 配置（从 Hermes config.yaml 读取）
+    DEFAULT_BASE_URL = "https://token-plan-cn.xiaomimimo.com/v1"
+    DEFAULT_MODEL = "mimo-v2.5"
 
     # 系统提示词
     SYSTEM_PROMPT = """你是一个专业的技术视频内容整理助手，擅长将语音转写文本整理为结构化的技术文档。
@@ -49,7 +49,7 @@ class LLMSummarizer:
 
         if not self.api_key:
             raise ValueError(
-                "LongCat API Key 未配置。\n"
+                "MiMo API Key 未配置。\n"
                 "请设置环境变量 LONGCAT_API_KEY 或传入 api_key 参数。"
             )
 
@@ -179,7 +179,7 @@ class LLMSummarizer:
 
 
 def load_api_key_from_hermes_config() -> Optional[str]:
-    """从 Hermes config.yaml 读取 LongCat API Key"""
+    """从 Hermes config.yaml 读取 MiMo API Key"""
     import yaml
 
     config_paths = [

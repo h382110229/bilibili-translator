@@ -41,12 +41,9 @@ from video_frame_extractor import VideoFrameExtractor
 from ocr_processor import OCRProcessor
 from content_filter import ContentFilter, create_default_filter
 
-# Obsidian 知识库路径（可通过环境变量覆盖）
-OBSIDIAN_VAULT = os.environ.get("OBSIDIAN_VAULT", os.path.expanduser("~/Github/HawkNote"))
-OBSIDIAN_BILIBILI_DIR = os.environ.get(
-    "OBSIDIAN_BILIBILI_DIR",
-    os.path.join(OBSIDIAN_VAULT, "学习资源", "B站视频笔记自动化")
-)
+# Obsidian 知识库路径
+OBSIDIAN_VAULT = os.path.expanduser("~/Github/HawkNote")
+OBSIDIAN_BILIBILI_DIR = os.path.join(OBSIDIAN_VAULT, "学习资源", "B站视频笔记自动化")
 
 
 def sanitize_filename(title: str, max_len: int = 80) -> str:
